@@ -26,7 +26,7 @@
 2. 打开首页过整页盾
 3. 有 `COOKIE` → 注入 cookie 复用登录态；失效则回退 `EMAIL` + `PASSWORD` 登录（登录成功后回写 `state.json`）
 4. 解析仪表盘所有服务器卡片与倒计时
-5. 只对剩余时间 ≤ `RENEW_THRESHOLD_H`（默认 24h）的服务器续期；倒计时解析失败按可续期处理
+5. 只对剩余时间 ≤ `RENEW_THRESHOLD_H`（默认 72h）的服务器续期；倒计时解析失败按可续期处理
 6. 逐台：`renewServer(id)` → 过 Turnstile（先等静默通过，不行再 `uc_gui_click_captcha`）→ 捕获 `POST /api/server/{id}/renew` 的返回
 7. 重新加载仪表盘，按倒计时差值验收（≥ 6 天才算成功）
 8. 有实际续期结果才发 TG；未到时间/`DRY_RUN` 只打日志不发通知
@@ -49,13 +49,13 @@
 | `TG_CHAT_ID` | ❌ 可选 | Telegram Chat ID |
 | `GH_PAT` | ❌ 可选 | 带 `repo` + `workflow` 的 classic PAT，用于回写 `COOKIE`（默认 `GITHUB_TOKEN` 不能写 secret） |
 
-Variables（可选）：`RENEW_THRESHOLD_H`，默认 `24`。
+Variables（可选）：`RENEW_THRESHOLD_H`，默认 `72`。
 
 ## 使用
 
 1. 在仓库 Settings → Secrets 里填好 `EMAIL` / `PASSWORD`（其余可选）
 2. Actions → `NobleHost Auto Renew` → Run workflow，勾 `dry_run` 先看日志和截图
-3. 确认能过盾、能登录、能读到倒计时后，再正常跑（cron 默认每天 UTC 22:30）
+3. 确认能过盾、能登录、能读到倒计时后，再正常跑（cron 默认每月 1/6/11/16/21/26/31 日 UTC 22:30，约每 5 天一次）
 
 ## 环境变量
 
@@ -66,7 +66,7 @@ Variables（可选）：`RENEW_THRESHOLD_H`，默认 `24`。
 | `COOKIE` | - | 登录态 JSON，优先使用 |
 | `STATE_FILE` | `state.json` | 登录态落盘路径（用于回写 secret） |
 | `SERVER_IDS` | 全部 | 逗号分隔，只处理指定服务器 |
-| `RENEW_THRESHOLD_H` | `24` | 剩余小时数 ≤ 该值才续期 |
+| `RENEW_THRESHOLD_H` | `72` | 剩余小时数 ≤ 该值才续期（5 天跑一次、7 天周期，留 2 天缓冲） |
 | `SHIELD_TIMEOUT` | `240` | 整页盾/页面加载等待秒数 |
 | `DRY_RUN` | - | `1` 只检查不续期 |
 | `DEBUG` | - | `1` 额外截调试图 |

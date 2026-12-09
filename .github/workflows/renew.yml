@@ -2,7 +2,7 @@ name: NobleHost Auto Renew
 
 on:
   schedule:
-  - cron: '30 22 * * *'  # 每天 UTC 22:30 (北京时间 6:30)，按到期时间自行修改
+  - cron: '30 22 */5 * *'  # 每月 1/6/11/16/21/26/31 日 UTC 22:30（北京 06:30），约每 5 天一次
   workflow_dispatch:
     inputs:
       dry_run:
@@ -52,7 +52,7 @@ jobs:
         COOKIE: ${{ secrets.COOKIE }}
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        RENEW_THRESHOLD_H: ${{ vars.RENEW_THRESHOLD_H || '24' }}
+        RENEW_THRESHOLD_H: ${{ vars.RENEW_THRESHOLD_H || '72' }}
         SHIELD_TIMEOUT: '240'
         DRY_RUN: ${{ github.event.inputs.dry_run == 'true' && '1' || '' }}
         DEBUG: ${{ github.event.inputs.dry_run == 'true' && '1' || '' }}

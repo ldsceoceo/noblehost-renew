@@ -21,7 +21,7 @@ TG_CHAT_ID = os.environ.get("TG_CHAT_ID") or ""
 
 BASE_URL = (os.environ.get("BASE_URL") or "https://game.noblehost.cc").rstrip("/")
 SERVER_IDS = [x.strip() for x in (os.environ.get("SERVER_IDS") or "").split(",") if x.strip()]
-THRESHOLD_H = float(os.environ.get("RENEW_THRESHOLD_H") or 24)
+THRESHOLD_H = float(os.environ.get("RENEW_THRESHOLD_H") or 72)
 SHIELD_TIMEOUT = int(os.environ.get("SHIELD_TIMEOUT") or 240)
 DRY_RUN = (os.environ.get("DRY_RUN") or "").strip().lower() in ("1", "true", "yes", "on")
 DEBUG = (os.environ.get("DEBUG") or "").strip().lower() in ("1", "true", "yes", "on")
