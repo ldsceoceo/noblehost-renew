@@ -485,14 +485,15 @@ def main():
             log("❌ 缺少 EMAIL / PASSWORD（也没有 COOKIE），无法登录")
             return 1
 
-    is_proxy = os.environ.get("IS_PROXY", "false").lower() == "true"
-    proxy = (os.environ.get("PROXY_SERVER") or "").strip()
+    IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
+    proxy_str = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1081"
     sb_kwargs = {"uc": True, "headless": False, "chromium_arg": "--window-size=1280,800"}
-    if is_proxy and proxy:
-        log("🔗 挂载代理: %s" % proxy)
-        sb_kwargs["proxy"] = proxy
+
+    if IS_PROXY:
+        log("🔗 挂载代理: %s" % proxy_str)
+        sb_kwargs["proxy"] = proxy_str
     else:
-        log("🌐 直连访问")
+        log("🌐 未使用代理，直连访问")
 
     ok = True
     lines = []
