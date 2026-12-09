@@ -2,7 +2,7 @@ name: NobleHost Auto Renew
 
 on:
   schedule:
-  - cron: '30 22 */5 * *'  # 每月 1/6/11/16/21/26/31 日 UTC 22:30（北京 06:30），约每 5 天一次
+  - cron: '30 22 */6 * *'  # 每月 1/7/13/19/25/31 日 UTC 22:30（北京 06:30），约每 6 天一次
   workflow_dispatch:
     inputs:
       dry_run:
@@ -52,7 +52,7 @@ jobs:
         COOKIE: ${{ secrets.COOKIE }}
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        RENEW_THRESHOLD_H: ${{ vars.RENEW_THRESHOLD_H || '72' }}
+        RENEW_THRESHOLD_H: ${{ vars.RENEW_THRESHOLD_H || '168' }}
         SHIELD_TIMEOUT: '240'
         DRY_RUN: ${{ github.event.inputs.dry_run == 'true' && '1' || '' }}
         DEBUG: ${{ github.event.inputs.dry_run == 'true' && '1' || '' }}
@@ -82,17 +82,70 @@ jobs:
           echo "state.json missing or GH_TOKEN not set, skip"
         fi
 
-    - name: 🕒 更新运行时间
+    - name: 🕒 更新运行时间与下次 Cron
       if: always()
+      continue-on-error: true
+      env:
+        GH_PAT: ${{ secrets.GH_PAT }}
       run: |
+        set -u
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
         echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
         git add time.txt
+
+        WF=.github/workflows/renew.yml
+        CRON="未改动"
+        if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+          echo "🧪 dry_run：只更新 time.txt，不改 Cron"
+        else
+          NOW=$(date -u +%s)
+          DUE_EPOCH=0
+          if [ -f due.txt ]; then
+            DUE=$(tr -d '[:space:]' < due.txt)
+            DUE_EPOCH=$(date -u -d "$DUE" +%s 2>/dev/null || echo 0)
+            echo "📅 到期时间: $DUE"
+          else
+            echo "⚠️ 未找到 due.txt"
+          fi
+
+          if [ "$DUE_EPOCH" -gt "$NOW" ]; then
+            NEXT=$((DUE_EPOCH - 20 * 3600))
+            if [ "$NEXT" -lt $((NOW + 1800)) ]; then
+              echo "⚠️ 距到期不足 20 小时，改为 6 小时后重试"
+              NEXT=$((NOW + 6 * 3600))
+            fi
+          else
+            echo "⚠️ 到期时间未知或已过期，6 小时后重试"
+            NEXT=$((NOW + 6 * 3600))
+          fi
+
+          CRON="$(date -u -d "@$NEXT" +'%M %H %-d %-m') *"
+          NEXT_HUMAN=$(date -u -d "@$NEXT" +'%Y-%m-%d %H:%M')
+          echo "⏰ 下次运行: $NEXT_HUMAN UTC"
+          echo "📟 新 Cron: $CRON"
+
+          LINE=$(grep -n "cron: '" "$WF" | head -n1 | cut -d: -f1)
+          if [ -n "$LINE" ]; then
+            sed -i "${LINE}c\\  - cron: '$CRON'  # 自动更新：到期前 20 小时（$NEXT_HUMAN UTC）" "$WF"
+            git add "$WF"
+          else
+            echo "⚠️ 未找到 cron 行，保持原调度"
+          fi
+        fi
+
+        # 改 workflow 文件必须用带 workflow 权限的 PAT，默认 GITHUB_TOKEN 会被拒绝
+        if [ -n "${GH_PAT:-}" ]; then
+          git remote set-url origin "https://x-access-token:${GH_PAT}@github.com/${{ github.repository }}.git"
+        else
+          echo "⚠️ 未配置 GH_PAT，无法推送 workflow 改动"
+          exit 0
+        fi
+
         if git diff --cached --quiet; then
           echo "No need to commit"
         else
-          git commit -m "⏱️ Auto Update by Github Actions $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
+          git commit -m "⏱️ 运行于 $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M') · 下次 cron: $CRON"
           git pull --rebase origin main || true
           git push origin main || true
         fi
