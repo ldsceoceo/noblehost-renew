@@ -139,15 +139,17 @@ JS_HAS_LOGIN = "return !!document.querySelector('#loginForm')"
 JS_HAS_DASH = "return document.querySelectorAll('.server-card-full-bg[data-server-id]').length > 0"
 
 JS_SERVERS = """
-return Array.from(document.querySelectorAll('.server-card-full-bg[data-server-id]')).map(function(c){
-    var t = c.querySelector('.server-title');
-    var b = c.querySelector('[title="Expiration Countdown"]');
-    return {
-        id: c.getAttribute('data-server-id'),
-        name: (t ? t.textContent : '').trim(),
-        rem: (b ? b.textContent : '').trim()
-    };
-});
+(function(){
+    return Array.from(document.querySelectorAll('.server-card-full-bg[data-server-id]')).map(function(c){
+        var t = c.querySelector('.server-title');
+        var b = c.querySelector('[title="Expiration Countdown"]');
+        return {
+            id: c.getAttribute('data-server-id'),
+            name: (t ? t.textContent : '').trim(),
+            rem: (b ? b.textContent : '').trim()
+        };
+    });
+})()
 """
 
 JS_HOOK_FETCH = """
@@ -177,8 +179,11 @@ JS_HOOK_FETCH = """
 """
 
 JS_MODAL_OPEN = """
-return !!document.querySelector('#renewModal') &&
-       getComputedStyle(document.querySelector('#renewModal')).display !== 'none';
+(function(){
+    var m = document.querySelector('#renewModal');
+    if (!m) return false;
+    return getComputedStyle(m).display !== 'none';
+})()
 """
 
 
@@ -342,7 +347,11 @@ def load_cookies(sb):
 
 def save_state(sb):
     try:
-        cookies = sb.driver.get_cookies()
+        try:
+            cookies = sb.driver.get_cookies()
+        except Exception:
+            cdp = getattr(sb, "cdp", None) or getattr(sb.driver, "cdp", None)
+            cookies = cdp.get_all_cookies() if hasattr(cdp, "get_all_cookies") else []
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump({"cookies": cookies}, f, ensure_ascii=False)
         log("💾 登录态已写入 %s (%d 个 cookie)" % (STATE_FILE, len(cookies)))
@@ -487,7 +496,7 @@ def main():
 
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
     proxy_str = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1081"
-    sb_kwargs = {"uc": True, "headless": False, "chromium_arg": "--window-size=1280,800"}
+    sb_kwargs = {"uc": True, "headless": False, "chromium_arg": "--window-size=1920,1000"}
 
     if IS_PROXY:
         log("🔗 挂载代理: %s" % proxy_str)
@@ -500,7 +509,7 @@ def main():
     with SB(**sb_kwargs) as sb:
         try:
             try:
-                sb.open("https://api.ip.sb/ip")
+                sb.uc_open_with_reconnect("https://api.ip.sb/ip", reconnect_time=3)
                 log("📍 出口 IP: %s" % (sb.get_text("body") or "").strip())
             except Exception:
                 pass
@@ -509,7 +518,7 @@ def main():
 
             logged_in = False
             if COOKIE.strip() and load_cookies(sb):
-                sb.open(BASE_URL + "/")
+                sb.uc_open_with_reconnect(BASE_URL + "/", reconnect_time=4)
                 logged_in = wait_js(sb, JS_HAS_DASH, 40, "COOKIE 登录态")
                 if not logged_in:
                     log("ℹ️ COOKIE 已失效，回退账号密码登录")
@@ -576,7 +585,7 @@ def main():
                     lines.append("❌ %s %s\n   %s" % (sid, s.get("name") or "", e))
                     continue
 
-                sb.open(BASE_URL + "/")
+                sb.uc_open_with_reconnect(BASE_URL + "/", reconnect_time=4)
                 if not wait_js(sb, JS_HAS_DASH, SHIELD_TIMEOUT, "续期后仪表盘"):
                     ok = False
                     shot(sb, "after-renew-no-dashboard-%s" % sid)
