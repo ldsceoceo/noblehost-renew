@@ -139,17 +139,16 @@ JS_HAS_LOGIN = "return !!document.querySelector('#loginForm')"
 JS_HAS_DASH = "return document.querySelectorAll('.server-card-full-bg[data-server-id]').length > 0"
 
 JS_SERVERS = """
-(function(){
-    return Array.from(document.querySelectorAll('.server-card-full-bg[data-server-id]')).map(function(c){
-        var t = c.querySelector('.server-title');
-        var b = c.querySelector('[title="Expiration Countdown"]');
-        return {
-            id: c.getAttribute('data-server-id'),
-            name: (t ? t.textContent : '').trim(),
-            rem: (b ? b.textContent : '').trim()
-        };
-    });
-})()
+var arr = Array.from(document.querySelectorAll('.server-card-full-bg[data-server-id]')).map(function(c){
+    var t = c.querySelector('.server-title');
+    var b = c.querySelector('[title="Expiration Countdown"]');
+    return {
+        id: c.getAttribute('data-server-id'),
+        name: (t ? t.textContent : '').trim(),
+        rem: (b ? b.textContent : '').trim()
+    };
+});
+return JSON.stringify(arr);
 """
 
 JS_HOOK_FETCH = """
@@ -179,35 +178,59 @@ JS_HOOK_FETCH = """
 """
 
 JS_MODAL_OPEN = """
-(function(){
-    var m = document.querySelector('#renewModal');
-    if (!m) return false;
-    return getComputedStyle(m).display !== 'none';
-})()
+var m = document.querySelector('#renewModal');
+return !!m && getComputedStyle(m).display !== 'none';
+"""
+
+JS_DISMISS = """
+var acts = [];
+try {
+    if (!document.getElementById('nh-hide-overlay')) {
+        var st = document.createElement('style');
+        st.id = 'nh-hide-overlay';
+        st.textContent = '#trustpilot-review-card,#global-announcement,.advent-modal-box,.advent-modal-backdrop{display:none !important;visibility:hidden !important;}';
+        document.head.appendChild(st);
+        acts.push('css');
+    }
+} catch(e) {}
+try {
+    var b = document.querySelector('#tp-dismiss-btn');
+    if (b) { b.click(); acts.push('tp'); }
+} catch(e) {}
+try {
+    var c = document.querySelector('#global-announcement button.announcement-close');
+    if (c) { c.click(); acts.push('ann'); }
+} catch(e) {}
+try {
+    var tc = document.querySelector('#toast-container');
+    if (tc && tc.children.length) { tc.innerHTML = ''; acts.push('toast'); }
+} catch(e) {}
+return acts.join(',');
 """
 
 
 def js_token(container):
     return """
-(function(){
-    var sel = %r;
-    var c = document.querySelector(sel);
-    try {
-        if (window.turnstile && window.turnstile.getResponse) {
-            var t = window.turnstile.getResponse(%r);
-            if (t && t.length > 20) return t;
-        }
-    } catch(e) {}
-    if (c) {
-        var i = c.querySelector('input[name="cf-turnstile-response"]');
-        if (i && i.value && i.value.length > 20) return i.value;
+var sel = %r;
+var c = document.querySelector(sel);
+var t = '';
+try {
+    if (window.turnstile && window.turnstile.getResponse) {
+        var r = window.turnstile.getResponse(%r);
+        if (r && r.length > 20) t = r;
     }
+} catch(e) {}
+if (!t && c) {
+    var i = c.querySelector('input[name="cf-turnstile-response"]');
+    if (i && i.value && i.value.length > 20) t = i.value;
+}
+if (!t) {
     var all = document.querySelectorAll('input[name="cf-turnstile-response"]');
     for (var k = 0; k < all.length; k++) {
-        if (all[k].value && all[k].value.length > 20) return all[k].value;
+        if (all[k].value && all[k].value.length > 20) { t = all[k].value; break; }
     }
-    return '';
-})()
+}
+return t;
 """ % (container, container.lstrip("#"))
 
 
@@ -251,6 +274,14 @@ def js_fill(sb, selector, value):
         return 'ok';
     })()
     """ % (selector, safe, safe))
+
+
+def dismiss_overlays(sb):
+    try:
+        r = sb.execute_script(JS_DISMISS)
+        log("🧹 遮挡清理: %s" % (r or "无"))
+    except Exception as e:
+        log("⚠️ 遮挡清理失败: %s" % e)
 
 
 def wait_js(sb, script, timeout, label):
@@ -412,12 +443,28 @@ def login(sb):
 
 def get_servers(sb):
     try:
-        data = sb.execute_script(JS_SERVERS) or []
+        raw = sb.execute_script(JS_SERVERS)
     except Exception as e:
         log("⚠️ 读取服务器列表失败: %s" % e)
         return []
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except Exception as e:
+            log("⚠️ 服务器列表 JSON 解析失败: %s | %r" % (e, raw[:200]))
+            data = []
+    if not data:
+        try:
+            log("🔎 诊断 url=%s title=%r cards=%r viewport=%r" % (
+                sb.get_current_url(), sb.get_title(),
+                sb.execute_script("return document.querySelectorAll('.server-card-full-bg[data-server-id]').length"),
+                sb.execute_script("return [window.innerWidth, window.innerHeight, window.devicePixelRatio]"),
+            ))
+        except Exception as e:
+            log("🔎 诊断失败: %s" % e)
     out = []
-    for s in data:
+    for s in (data or []):
         s["sec"] = parse_countdown(s.get("rem"))
         out.append(s)
     return out
@@ -509,6 +556,12 @@ def main():
     with SB(**sb_kwargs) as sb:
         try:
             try:
+                sb.driver.set_window_size(1900, 1000)
+                log("🪟 窗口尺寸: %s" % sb.driver.get_window_size())
+            except Exception as e:
+                log("⚠️ 设置窗口尺寸失败: %s" % e)
+
+            try:
                 sb.uc_open_with_reconnect("https://api.ip.sb/ip", reconnect_time=3)
                 log("📍 出口 IP: %s" % (sb.get_text("body") or "").strip())
             except Exception:
@@ -539,6 +592,7 @@ def main():
                     shot(sb, "no-dashboard")
                     tg_send("❌", "仪表盘加载失败", ["🔗 %s" % BASE_URL])
                     return 1
+            dismiss_overlays(sb)
             debug_shot(sb, "dashboard")
 
             servers = get_servers(sb)
@@ -591,6 +645,7 @@ def main():
                     shot(sb, "after-renew-no-dashboard-%s" % sid)
                     lines.append("❌ %s %s\n   续期后仪表盘未加载" % (sid, s.get("name") or ""))
                     continue
+                dismiss_overlays(sb)
                 debug_shot(sb, "after-renew-%s" % sid)
 
                 now = find_server(sb, sid)
