@@ -300,6 +300,58 @@ def wait_js(sb, script, timeout, label):
     return False
 
 
+JS_CF_RECT = """
+var c = document.querySelector(%r);
+if (!c) return '';
+var f = (c.tagName === 'IFRAME') ? c : c.querySelector('iframe');
+if (!f) return '';
+var r = f.getBoundingClientRect();
+return JSON.stringify({x:r.left,y:r.top,w:r.width,h:r.height,iw:window.innerWidth,ih:window.innerHeight,dpr:window.devicePixelRatio||1});
+"""
+
+
+def click_cf_box(sb, container, label):
+    try:
+        raw = sb.execute_script(JS_CF_RECT % container)
+    except Exception as e:
+        log("⚠️ 读取 Turnstile 位置失败: %s" % e)
+        return False
+    if not raw:
+        log("⚠️ 未找到 Turnstile iframe: %s" % container)
+        return False
+    try:
+        r = json.loads(raw)
+    except Exception:
+        log("⚠️ Turnstile 位置解析失败: %r" % (raw,))
+        return False
+    if r.get("w", 0) < 8 or r.get("h", 0) < 8:
+        log("⚠️ Turnstile iframe 尺寸异常: %s" % raw)
+        return False
+    try:
+        win = sb.driver.get_window_rect()
+        sx = float(win["x"]) + float(r["x"]) + float(r["w"]) * (32.0 / 300.0)
+        sy = float(win["y"]) + float(win["height"]) - float(r.get("ih") or 0) + float(r["y"]) + float(r["h"]) * 0.5
+    except Exception as e:
+        log("⚠️ 计算 Turnstile 坐标失败: %s" % e)
+        return False
+    log("🖱️ Turnstile 点击 (%s): (%.0f, %.0f) rect=%s win=%s" % (label, sx, sy, raw, win))
+    try:
+        sb.driver.disconnect()
+    except Exception as e:
+        log("⚠️ disconnect 异常: %s" % e)
+    try:
+        sb.driver.uc_gui_click_x_y(sx, sy, timeframe=0.3)
+        return True
+    except Exception as e:
+        log("⚠️ 坐标点击异常: %s" % e)
+        return False
+    finally:
+        try:
+            sb.driver.reconnect(1.0)
+        except Exception as e:
+            log("⚠️ reconnect 异常: %s" % e)
+
+
 def solve_turnstile(sb, container, label, timeout=120):
     log("🔍 处理 Turnstile: %s" % label)
     start = time.time()
@@ -320,10 +372,11 @@ def solve_turnstile(sb, container, label, timeout=120):
             except Exception:
                 pass
             log("🖱️ 第 %d 次点击验证框 (%s)" % (attempts, label))
-            try:
-                sb.uc_gui_click_captcha()
-            except Exception as e:
-                log("⚠️ uc_gui_click_captcha 异常: %s" % e)
+            if not click_cf_box(sb, container, label):
+                try:
+                    sb.uc_gui_click_captcha()
+                except Exception as e:
+                    log("⚠️ uc_gui_click_captcha 异常: %s" % e)
         time.sleep(0.5)
     log("❌ %s Turnstile 在 %ds 内未通过" % (label, timeout))
     return ""
