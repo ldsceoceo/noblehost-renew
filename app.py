@@ -826,6 +826,11 @@ def ocr_engines():
         return _OCR_ENGINES
     engines = []
     try:
+        import onnxruntime
+        onnxruntime.set_default_logger_severity(3)
+    except Exception:
+        pass
+    try:
         import ddddocr
     except Exception as e:
         log("⚠️ 导入 ddddocr 失败: %s" % e)
@@ -894,24 +899,154 @@ def captcha_variants(img_bytes):
     return variants
 
 
+def captcha_inv_scale_variants(img_bytes):
+    variants = []
+    try:
+        import cv2
+        import numpy as np
+        arr = np.frombuffer(img_bytes, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is not None and bgr.size > 0:
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            for fx, fy in ((1.05, 1.0), (1.15, 1.0), (0.9, 0.9), (1.3, 1.3)):
+                scaled = cv2.resize(gray, None, fx=fx, fy=fy, interpolation=cv2.INTER_CUBIC)
+                ok, buf = cv2.imencode(".png", 255 - scaled)
+                if ok:
+                    variants.append(("inv-scale-%.2fx%.2f-" % (fx, fy), buf.tobytes()))
+    except Exception as e:
+        log("⚠️ 验证码缩放预处理失败: %s" % e)
+    return variants
+
+
+def _ocr_text(eng, data):
+    fn = getattr(eng, "classification", None) or getattr(eng, "ocr", None)
+    if not fn:
+        return ""
+    res = fn(data)
+    if isinstance(res, dict):
+        res = res.get("text") or ""
+    return str(res).strip()
+
+
+def _char_candidates(img_bytes, expected_len):
+    try:
+        exp = int(expected_len)
+    except Exception:
+        return []
+    if exp <= 0 or exp > 16:
+        return []
+    try:
+        import cv2
+        import numpy as np
+        arr = np.frombuffer(img_bytes, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            return []
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        mask = (gray < 140).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
+        n, lab, st, _ = cv2.connectedComponentsWithStats(mask, 8)
+        comps = [i for i in range(1, n) if st[i][4] >= 70 and st[i][2] >= 6 and st[i][3] >= 12]
+        comps.sort(key=lambda i: int(st[i][0]))
+    except Exception as e:
+        log("⚠️ 验证码字符分割失败: %s" % e)
+        return []
+    if not comps:
+        return []
+    parts = {j: 1 for j in range(len(comps))}
+    need = exp - len(comps)
+    while need > 0:
+        grow = [j for j in range(len(comps)) if parts[j] < 3]
+        if not grow:
+            break
+        j = max(grow, key=lambda x: int(st[comps[x]][2]) / parts[x])
+        parts[j] += 1
+        need -= 1
+    if sum(parts.values()) != exp:
+        return []
+    engines = [(name, eng) for name, eng in ocr_engines() if name in ("default", "old")]
+    if not engines:
+        return []
+
+    def read_comp(idx, want):
+        x, y, w, h, a = [int(v) for v in st[idx]]
+        cm = (lab == idx).astype(np.uint8) * 255
+        outs = []
+        for pad in (2, 4, 6):
+            for sc in (1.0, 1.5):
+                sub = np.where(cm[y:y + h, x:x + w] > 0, 0, 255).astype(np.uint8)
+                sub = cv2.copyMakeBorder(sub, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
+                if sc != 1.0:
+                    sub = cv2.resize(sub, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+                ok, buf = cv2.imencode(".png", sub)
+                if not ok:
+                    continue
+                data = buf.tobytes()
+                for name, eng in engines:
+                    try:
+                        r = _ocr_text(eng, data)
+                    except Exception:
+                        r = ""
+                    if len(r) == want and r.isascii() and r.isalnum():
+                        outs.append(r)
+        return outs
+
+    slots = []
+    multi_opts = []
+    for j, idx in enumerate(comps):
+        cnt = parts[j]
+        outs = read_comp(idx, cnt)
+        if not outs:
+            return []
+        counts = {}
+        for r in outs:
+            counts[r] = counts.get(r, 0) + 1
+        raw = max(counts.keys(), key=lambda k: (counts[k], -outs.index(k)))
+        if cnt == 1:
+            slots.append(("one", raw))
+        else:
+            opts = []
+            for v in (raw.upper(), raw.lower(), raw):
+                if v not in opts:
+                    opts.append(v)
+            slots.append(("multi", len(multi_opts)))
+            multi_opts.append(opts)
+    combos = [()]
+    for opts in multi_opts:
+        combos = [c + (o,) for c in combos for o in opts]
+    results = []
+    for combo in combos[:2]:
+        out = []
+        for kind, val in slots:
+            out.append(val if kind == "one" else combo[val])
+        s = "".join(out)
+        if len(s) == exp and s not in results:
+            results.append(s)
+    return results
+
+
 def recognize_captcha(img_bytes, expected_len=None):
     counts = {}
     order = {}
     seq = 0
+    inv_counts = {}
+    inv_order = {}
+    inv_seq = 0
+    engines = ocr_engines()
     for prefix, data, skip_beta in captcha_variants(img_bytes):
-        for name, eng in ocr_engines():
+        for name, eng in engines:
             if skip_beta and name == "beta":
                 continue
             try:
-                fn = getattr(eng, "classification", None) or getattr(eng, "ocr", None)
-                if not fn:
-                    continue
-                res = fn(data)
-                if isinstance(res, dict):
-                    res = res.get("text") or ""
-                res = str(res).strip()
+                res = _ocr_text(eng, data)
                 vlog("🔤 OCR %s%s -> %r" % (prefix, name, res))
                 if res:
+                    if "inv" in prefix:
+                        if res not in inv_counts:
+                            inv_counts[res] = 0
+                            inv_order[res] = inv_seq
+                            inv_seq += 1
+                        inv_counts[res] += 1
                     if res not in counts:
                         counts[res] = 0
                         order[res] = seq
@@ -919,19 +1054,56 @@ def recognize_captcha(img_bytes, expected_len=None):
                     counts[res] += 1
             except Exception as e:
                 log("⚠️ OCR (%s%s) 识别失败: %s" % (prefix, name, e))
+    for prefix, data in captcha_inv_scale_variants(img_bytes):
+        for name, eng in engines:
+            if name == "beta":
+                continue
+            try:
+                res = _ocr_text(eng, data)
+                vlog("🔤 OCR %s%s -> %r" % (prefix, name, res))
+                if res:
+                    if res not in inv_counts:
+                        inv_counts[res] = 0
+                        inv_order[res] = inv_seq
+                        inv_seq += 1
+                    inv_counts[res] += 1
+            except Exception as e:
+                log("⚠️ OCR (%s%s) 识别失败: %s" % (prefix, name, e))
     out = list(counts.keys())
+    inv_out = list(inv_counts.keys())
+    exp = None
     if expected_len:
         try:
             exp = int(expected_len)
             matched = [s for s in out if len(s) == exp]
             if matched:
                 out = matched
+            inv_matched = [s for s in inv_out if len(s) == exp]
+            if inv_matched:
+                inv_out = inv_matched
         except Exception:
             pass
     out.sort(key=lambda s: (-counts.get(s, 0), order.get(s, 1 << 30)))
+    inv_out.sort(key=lambda s: (-inv_counts.get(s, 0), inv_order.get(s, 1 << 30)))
     if out:
         vlog("🗳️ OCR 投票: %s" % ", ".join("%r×%d" % (s, counts[s]) for s in out[:5]))
-    return out
+    if inv_out:
+        vlog("🎨 反色 OCR 投票: %s" % ", ".join("%r×%d" % (s, inv_counts[s]) for s in inv_out[:5]))
+    merged = []
+    def add(s):
+        if s and s not in merged:
+            merged.append(s)
+    if out:
+        add(out[0])
+    for s in _char_candidates(img_bytes, exp):
+        add(s)
+    if inv_out:
+        add(inv_out[0])
+    for s in out:
+        add(s)
+    if merged:
+        vlog("🧩 合并候选: %s" % merged[:5])
+    return merged
 
 
 def renew_body_summary(body):
