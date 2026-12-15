@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import base64
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import traceback
@@ -27,6 +29,7 @@ DRY_RUN = (os.environ.get("DRY_RUN") or "").strip().lower() in ("1", "true", "ye
 DEBUG = (os.environ.get("DEBUG") or "").strip().lower() in ("1", "true", "yes", "on")
 SHOT_DIR = os.environ.get("SHOT_DIR") or "screenshots"
 STATE_FILE = os.environ.get("STATE_FILE") or "state.json"
+RENEW_ROUNDS = 3
 
 PWD_WORD = "pass" + "word"
 PWD_SEL = 'input[name="%s"], input[type="%s"]' % (PWD_WORD, PWD_WORD)
@@ -154,6 +157,7 @@ return JSON.stringify(arr);
 JS_HOOK_FETCH = """
 (function(){
     window.__nh_renew = null;
+    window.__nh_renew_q = [];
     if (window.__nh_hooked) return 'already';
     window.__nh_hooked = true;
     var of = window.fetch;
@@ -167,8 +171,15 @@ JS_HOOK_FETCH = """
                         var b = null;
                         try { b = JSON.parse(t); } catch(e) { b = t; }
                         window.__nh_renew = {status: r.status, body: b};
-                    }).catch(function(){ window.__nh_renew = {status: r.status, body: null}; });
-                }).catch(function(e){ window.__nh_renew = {status: 0, body: String(e)}; });
+                        window.__nh_renew_q.push({status: r.status, body: b, url: url});
+                    }).catch(function(){
+                        window.__nh_renew = {status: r.status, body: null};
+                        window.__nh_renew_q.push({status: r.status, body: null, url: url});
+                    });
+                }).catch(function(e){
+                    window.__nh_renew = {status: 0, body: String(e)};
+                    window.__nh_renew_q.push({status: 0, body: String(e), url: url});
+                });
             }
         } catch(e) {}
         return p;
@@ -176,6 +187,8 @@ JS_HOOK_FETCH = """
     return 'ok';
 })()
 """
+
+JS_GET_RENEWS = "return JSON.stringify(window.__nh_renew_q || []);"
 
 JS_MODAL_OPEN = """
 var m = document.querySelector('#renewModal');
@@ -212,11 +225,12 @@ return acts.join(',');
 def js_token(container):
     return """
 var sel = %r;
-var c = document.querySelector(sel);
+var c = null;
+try { c = sel ? document.querySelector(sel) : null; } catch(e) {}
 var t = '';
 try {
     if (window.turnstile && window.turnstile.getResponse) {
-        var r = window.turnstile.getResponse(%r);
+        var r = window.turnstile.getResponse();
         if (r && r.length > 20) t = r;
     }
 } catch(e) {}
@@ -231,31 +245,38 @@ if (!t) {
     }
 }
 return t;
-""" % (container, container.lstrip("#"))
+""" % (container,)
 
 
 def js_expand(container):
     return """
 (function(){
-    var c = document.querySelector(%r);
-    if (!c) return 'no-container';
-    var el = c;
-    for (var i = 0; i < 12; i++) {
-        el = el.parentElement;
-        if (!el) break;
-        var s = window.getComputedStyle(el);
-        if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
-            el.style.overflow = 'visible';
-        el.style.minWidth = 'max-content';
-    }
-    c.querySelectorAll('iframe').forEach(function(f){
+    var sel = %r;
+    var root = null;
+    try { root = sel ? document.querySelector(sel) : null; } catch(e) {}
+    if (!root) root = document;
+    var fs = [];
+    if (root.tagName === 'IFRAME') fs = [root];
+    else if (root.querySelectorAll) fs = Array.prototype.slice.call(root.querySelectorAll('iframe'));
+    var n = 0;
+    fs.forEach(function(f){
+        var r = f.getBoundingClientRect();
+        if (!r || r.width < 8 || r.height < 8) return;
+        var el = f.parentElement;
+        for (var i = 0; i < 6 && el && el !== root.parentElement; i++) {
+            var s = window.getComputedStyle(el);
+            if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
+                el.style.overflow = 'visible';
+            el = el.parentElement;
+        }
         f.style.width = '300px';
         f.style.height = '65px';
         f.style.minWidth = '300px';
         f.style.visibility = 'visible';
         f.style.opacity = '1';
+        n++;
     });
-    return 'done';
+    return 'done:' + n;
 })()
 """ % (container,)
 
@@ -301,13 +322,82 @@ def wait_js(sb, script, timeout, label):
 
 
 JS_CF_RECT = """
-var c = document.querySelector(%r);
-if (!c) return '';
-var f = (c.tagName === 'IFRAME') ? c : c.querySelector('iframe');
-if (!f) return '';
-var r = f.getBoundingClientRect();
-return JSON.stringify({x:r.left,y:r.top,w:r.width,h:r.height,iw:window.innerWidth,ih:window.innerHeight,dpr:window.devicePixelRatio||1});
+var sel = %r;
+var scope = null;
+try { if (sel) scope = document.querySelector(sel); } catch(e) {}
+function nhIframes(root) {
+    var out = [];
+    if (!root) return out;
+    var fs = [];
+    if (root.tagName === 'IFRAME') fs = [root];
+    else if (root.querySelectorAll) fs = Array.prototype.slice.call(root.querySelectorAll('iframe'));
+    for (var i = 0; i < fs.length; i++) {
+        var f = fs[i];
+        var r = f.getBoundingClientRect();
+        if (!r || r.width < 8 || r.height < 8) continue;
+        var cs = window.getComputedStyle(f);
+        if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) continue;
+        out.push({f: f, r: r});
+    }
+    return out;
+}
+var list = nhIframes(scope);
+if (!list.length) {
+    var modal = document.querySelector('#renewModal');
+    if (modal && modal !== scope) list = nhIframes(modal);
+}
+if (!list.length) {
+    list = nhIframes(document);
+    var cf = list.filter(function(x){
+        var s = (x.f.src || '') + ' ' + (x.f.name || '') + ' ' + (x.f.id || '');
+        try {
+            var p = x.f.closest('[class*="turnstile"],[id*="turnstile"],[data-sitekey]');
+            if (p) s += ' ' + (p.className || '') + ' ' + (p.id || '');
+        } catch(e) {}
+        return /challenge|turnstile|cf-/i.test(s);
+    });
+    if (cf.length) list = cf;
+}
+if (!list.length) return '';
+var vw = window.innerWidth, vh = window.innerHeight;
+list.sort(function(a, b){
+    var va = (a.r.top < vh && a.r.bottom > 0 && a.r.left < vw && a.r.right > 0) ? 1 : 0;
+    var vb = (b.r.top < vh && b.r.bottom > 0 && b.r.left < vw && b.r.right > 0) ? 1 : 0;
+    if (va !== vb) return vb - va;
+    return (b.r.width * b.r.height) - (a.r.width * a.r.height);
+});
+var best = list[0];
+var r = best.r;
+return JSON.stringify({x:r.left,y:r.top,w:r.width,h:r.height,iw:window.innerWidth,ih:window.innerHeight,dpr:window.devicePixelRatio||1,src:(best.f.src||'').slice(0,120),n:list.length});
 """
+
+
+def activate_window():
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
+            r = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--class", cls],
+                capture_output=True, text=True, timeout=3,
+            )
+            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
+            if wids:
+                subprocess.run(
+                    ["xdotool", "windowactivate", "--sync", wids[0]],
+                    timeout=3, stderr=subprocess.DEVNULL,
+                )
+                time.sleep(0.2)
+                return True
+        subprocess.run(
+            ["xdotool", "getactivewindow", "windowactivate"],
+            timeout=3, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.2)
+        return True
+    except Exception as e:
+        log("⚠️ 激活窗口失败: %s" % e)
+        return False
 
 
 def click_cf_box(sb, container, label):
@@ -335,6 +425,7 @@ def click_cf_box(sb, container, label):
         log("⚠️ 计算 Turnstile 坐标失败: %s" % e)
         return False
     log("🖱️ Turnstile 点击 (%s): (%.0f, %.0f) rect=%s win=%s" % (label, sx, sy, raw, win))
+    activate_window()
     try:
         sb.driver.disconnect()
     except Exception as e:
@@ -357,6 +448,7 @@ def solve_turnstile(sb, container, label, timeout=120):
     start = time.time()
     deadline = start + timeout
     attempts = 0
+    next_click = start + 12
     while time.time() < deadline:
         try:
             tok = sb.execute_script(js_token(container)) or ""
@@ -365,18 +457,20 @@ def solve_turnstile(sb, container, label, timeout=120):
         if tok:
             log("✅ %s Turnstile 已通过 (token %d 字符)" % (label, len(tok)))
             return tok
-        if attempts < 8 and time.time() - start >= 5 * (attempts + 1):
+        if attempts < 12 and time.time() >= next_click:
             attempts += 1
             try:
                 sb.execute_script(js_expand(container))
             except Exception:
                 pass
             log("🖱️ 第 %d 次点击验证框 (%s)" % (attempts, label))
-            if not click_cf_box(sb, container, label):
+            clicked = click_cf_box(sb, container, label)
+            if not clicked:
                 try:
                     sb.uc_gui_click_captcha()
                 except Exception as e:
                     log("⚠️ uc_gui_click_captcha 异常: %s" % e)
+            next_click = time.time() + (8 if clicked else 3)
         time.sleep(0.5)
     log("❌ %s Turnstile 在 %ds 内未通过" % (label, timeout))
     return ""
@@ -530,58 +624,263 @@ def find_server(sb, sid):
     return None
 
 
+_OCR_ENGINES = None
+
+
+def ocr_engines():
+    global _OCR_ENGINES
+    if _OCR_ENGINES is not None:
+        return _OCR_ENGINES
+    engines = []
+    try:
+        import ddddocr
+    except Exception as e:
+        log("⚠️ 导入 ddddocr 失败: %s" % e)
+        _OCR_ENGINES = engines
+        return engines
+    for name, kw in (("beta", {"beta": True}), ("default", {}), ("old", {"old": True})):
+        try:
+            engines.append((name, ddddocr.DdddOcr(show_ad=False, **kw)))
+        except Exception as e:
+            log("⚠️ 初始化 OCR (%s) 失败: %s" % (name, e))
+    _OCR_ENGINES = engines
+    return engines
+
+
+def decode_captcha_image(data):
+    if not data:
+        return b""
+    if isinstance(data, bytes):
+        return data
+    s = str(data).strip()
+    if s.lower().startswith("data:") and "," in s:
+        s = s.split(",", 1)[1]
+    s = re.sub(r"\s+", "", s)
+    return base64.b64decode(s)
+
+
+def recognize_captcha(img_bytes, expected_len=None):
+    out = []
+    for name, eng in ocr_engines():
+        try:
+            fn = getattr(eng, "classification", None) or getattr(eng, "ocr", None)
+            if not fn:
+                continue
+            res = fn(img_bytes)
+            if isinstance(res, dict):
+                res = res.get("text") or ""
+            res = str(res).strip()
+            log("🔤 OCR %s -> %r" % (name, res))
+            if res and res not in out:
+                out.append(res)
+        except Exception as e:
+            log("⚠️ OCR (%s) 识别失败: %s" % (name, e))
+    if expected_len:
+        try:
+            exp = int(expected_len)
+            matched = [s for s in out if len(s) == exp]
+            if matched:
+                out = matched
+        except Exception:
+            pass
+    return out
+
+
+def renew_body_summary(body):
+    if isinstance(body, dict):
+        b = dict(body)
+        cap = b.get("captcha")
+        if isinstance(cap, dict):
+            c = dict(cap)
+            img = c.get("image")
+            if isinstance(img, str):
+                c["image"] = "<data:%d chars>" % len(img)
+            b["captcha"] = c
+        try:
+            return json.dumps(b, ensure_ascii=False)[:400]
+        except Exception:
+            pass
+    return str(body)[:300]
+
+
+def get_renew_events(sb):
+    try:
+        raw = sb.execute_script(JS_GET_RENEWS)
+    except Exception:
+        return []
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return []
+    else:
+        data = raw
+    return data if isinstance(data, list) else []
+
+
+def wait_renew_event(sb, start_count, timeout, label):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        evs = get_renew_events(sb)
+        if len(evs) > start_count:
+            return evs[start_count]
+        time.sleep(0.5)
+    return None
+
+
+def post_renew(sb, sid, payload):
+    script = """
+(function(){
+    try {
+        fetch('/api/server/' + %s + '/renew', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(%s)
+        }).catch(function(e){ window.__nh_post_err = String(e); });
+        return 'sent';
+    } catch(e) { window.__nh_post_err = String(e); return 'err'; }
+})()
+""" % (json.dumps(sid), json.dumps(payload))
+    try:
+        sb.execute_script(script)
+    except Exception as e:
+        log("⚠️ 主动提交续期请求异常: %s" % e)
+
+
 def renew_one(sb, sid):
     log("\n🔄 续期服务器 %s" % sid)
     sb.execute_script(JS_HOOK_FETCH)
-    try:
-        sb.execute_script("try { renewServer(arguments[0]); } catch(e) { window.__nh_err = String(e); }", sid)
-    except Exception as e:
-        log("⚠️ 调用 renewServer 异常: %s" % e)
-
-    opened = False
-    for _ in range(40):
+    consumed = 0
+    last_err = "未知错误"
+    for rnd in range(1, RENEW_ROUNDS + 1):
+        log("🔁 第 %d/%d 轮续期 (%s)" % (rnd, RENEW_ROUNDS, sid))
+        if rnd > 1:
+            try:
+                sb.uc_open_with_reconnect(BASE_URL + "/", reconnect_time=4)
+                wait_js(sb, JS_HAS_DASH, SHIELD_TIMEOUT, "重载仪表盘")
+                dismiss_overlays(sb)
+                sb.execute_script(JS_HOOK_FETCH)
+                consumed = 0
+            except Exception as e:
+                log("⚠️ 重载仪表盘失败: %s" % e)
         try:
-            if sb.execute_script(JS_MODAL_OPEN):
-                opened = True
+            sb.execute_script("try { renewServer(arguments[0]); } catch(e) { window.__nh_err = String(e); }", sid)
+        except Exception as e:
+            log("⚠️ 调用 renewServer 异常: %s" % e)
+
+        opened = False
+        for _ in range(40):
+            try:
+                if sb.execute_script(JS_MODAL_OPEN):
+                    opened = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        if not opened:
+            shot(sb, "renew-modal-%s-r%d" % (sid, rnd))
+            last_err = "续期弹窗未打开"
+            if rnd < RENEW_ROUNDS:
+                continue
+            raise RuntimeError(last_err)
+        debug_shot(sb, "renew-modal-%s-r%d" % (sid, rnd))
+
+        tok = solve_turnstile(sb, "#renewModal", "续期 %s" % sid, 150)
+        if not tok:
+            shot(sb, "renew-turnstile-timeout-%s-r%d" % (sid, rnd))
+            last_err = "续期 Turnstile 未取得 token"
+            if rnd < RENEW_ROUNDS:
+                continue
+            raise RuntimeError(last_err)
+
+        ev = wait_renew_event(sb, consumed, 30, "首阶段续期响应")
+        if not ev:
+            log("⚠️ 未观察到自动提交的续期请求，主动提交 Turnstile 结果")
+            post_renew(sb, sid, {"cf-turnstile-response": tok})
+            ev = wait_renew_event(sb, consumed, 30, "首阶段续期响应(主动)")
+        if not ev:
+            shot(sb, "renew-no-response-%s-r%d" % (sid, rnd))
+            last_err = "未观察到首阶段续期请求结果（可能 Turnstile 未生效）"
+            if rnd < RENEW_ROUNDS:
+                continue
+            raise RuntimeError(last_err)
+        consumed += 1
+        status = ev.get("status")
+        body = ev.get("body")
+        log("📡 首阶段续期接口返回: %s %s" % (status, renew_body_summary(body)))
+        if isinstance(body, dict) and body.get("success") is True:
+            log("✅ 续期成功: %s" % (body.get("message") or "ok"))
+            return True
+
+        cap = body.get("captcha") if isinstance(body, dict) else None
+        if not isinstance(cap, dict) or not cap.get("id") or not cap.get("image"):
+            shot(sb, "renew-rejected-%s-r%d" % (sid, rnd))
+            last_err = "首阶段响应异常: HTTP %s %s" % (status, renew_body_summary(body))
+            if rnd < RENEW_ROUNDS:
+                continue
+            raise RuntimeError(last_err)
+
+        cid = str(cap.get("id"))
+        expected = cap.get("length")
+        try:
+            img_bytes = decode_captcha_image(cap.get("image"))
+        except Exception as e:
+            log("⚠️ 验证码图片解码失败: %s" % e)
+            img_bytes = b""
+        if not img_bytes:
+            shot(sb, "renew-captcha-decode-%s-r%d" % (sid, rnd))
+            last_err = "验证码图片解码失败"
+            if rnd < RENEW_ROUNDS:
+                continue
+            raise RuntimeError(last_err)
+
+        cands = recognize_captcha(img_bytes, expected)
+        if not cands:
+            shot(sb, "renew-captcha-ocr-empty-%s-r%d" % (sid, rnd))
+            last_err = "验证码 OCR 无结果"
+            if rnd < RENEW_ROUNDS:
+                continue
+            raise RuntimeError(last_err)
+        log("🧩 验证码 challenge=%s 长度=%s 候选=%s" % (cid, expected, cands))
+
+        for idx, ans in enumerate(cands[:3], 1):
+            try:
+                js_fill(sb, "#renewCaptchaAnswer", ans)
+            except Exception as e:
+                log("⚠️ 填写验证码输入框失败: %s" % e)
+            log("🖱️ 提交验证码 %d/%d: %r" % (idx, min(len(cands), 3), ans))
+            post_renew(sb, sid, {"captcha_challenge_id": cid, "captcha_answer": ans})
+            ev = wait_renew_event(sb, consumed, 30, "验证码响应")
+            if not ev:
+                shot(sb, "renew-captcha-no-response-%s-r%d" % (sid, rnd))
+                last_err = "验证码提交无响应"
                 break
-        except Exception:
-            pass
-        time.sleep(0.5)
-    if not opened:
-        shot(sb, "renew-modal-%s" % sid)
-        raise RuntimeError("续期弹窗未打开")
-    debug_shot(sb, "renew-modal-%s" % sid)
-
-    tok = solve_turnstile(sb, "#turnstile-renew-server", "续期 %s" % sid, 150)
-    if not tok:
-        shot(sb, "renew-turnstile-timeout-%s" % sid)
-        raise RuntimeError("续期 Turnstile 未取得 token")
-
-    res = None
-    deadline = time.time() + 90
-    while time.time() < deadline:
-        try:
-            res = sb.execute_script("return window.__nh_renew;")
-        except Exception:
-            res = None
-        if res:
-            break
-        time.sleep(0.5)
-    if not res:
-        shot(sb, "renew-no-response-%s" % sid)
-        raise RuntimeError("未观察到续期请求结果（可能 Turnstile 未生效）")
-
-    status = res.get("status")
-    body = res.get("body")
-    log("📡 续期接口返回: %s %s" % (status, str(body)[:300]))
-    if isinstance(body, dict):
-        if body.get("success") is False:
-            shot(sb, "renew-rejected-%s" % sid)
-            raise RuntimeError("续期被拒绝: %s" % (body.get("error") or body.get("message") or body))
-    elif status and int(status) >= 400:
-        shot(sb, "renew-http-%s-%s" % (status, sid))
-        raise RuntimeError("续期接口 HTTP %s: %s" % (status, str(body)[:300]))
-    return True
+            consumed += 1
+            status = ev.get("status")
+            body = ev.get("body")
+            log("📡 验证码接口返回: %s %s" % (status, renew_body_summary(body)))
+            if isinstance(body, dict) and body.get("success") is True:
+                log("✅ 续期成功: %s" % (body.get("message") or "ok"))
+                return True
+            if isinstance(body, dict):
+                last_err = body.get("error") or body.get("message") or renew_body_summary(body)
+                if body.get("challenge_exhausted"):
+                    log("⚠️ 验证码尝试次数耗尽")
+                    break
+                rem = body.get("attempts_remaining")
+                if rem is not None:
+                    try:
+                        if int(rem) <= 0:
+                            break
+                    except Exception:
+                        pass
+            else:
+                last_err = "HTTP %s %s" % (status, renew_body_summary(body))
+                break
+        shot(sb, "renew-captcha-failed-%s-r%d" % (sid, rnd))
+        log("⚠️ 第 %d 轮未成功: %s" % (rnd, last_err))
+    raise RuntimeError("续期失败（%d 轮）: %s" % (RENEW_ROUNDS, last_err))
 
 
 def main():
