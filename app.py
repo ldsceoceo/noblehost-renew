@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import base64
+import io
 import json
 import os
 import re
@@ -827,22 +828,44 @@ def decode_captcha_image(data):
     return base64.b64decode(s)
 
 
+def invert_captcha_image(img_bytes):
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(io.BytesIO(img_bytes)).convert("L")
+        inv = ImageOps.invert(im).convert("RGB")
+        buf = io.BytesIO()
+        inv.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception as e:
+        log("⚠️ 验证码图片反色失败: %s" % e)
+        return b""
+
+
 def recognize_captcha(img_bytes, expected_len=None):
     out = []
-    for name, eng in ocr_engines():
-        try:
-            fn = getattr(eng, "classification", None) or getattr(eng, "ocr", None)
-            if not fn:
+
+    def run_engines(data, prefix, skip_beta=False):
+        for name, eng in ocr_engines():
+            if skip_beta and name == "beta":
                 continue
-            res = fn(img_bytes)
-            if isinstance(res, dict):
-                res = res.get("text") or ""
-            res = str(res).strip()
-            log("🔤 OCR %s -> %r" % (name, res))
-            if res and res not in out:
-                out.append(res)
-        except Exception as e:
-            log("⚠️ OCR (%s) 识别失败: %s" % (name, e))
+            try:
+                fn = getattr(eng, "classification", None) or getattr(eng, "ocr", None)
+                if not fn:
+                    continue
+                res = fn(data)
+                if isinstance(res, dict):
+                    res = res.get("text") or ""
+                res = str(res).strip()
+                log("🔤 OCR %s%s -> %r" % (prefix, name, res))
+                if res and res not in out:
+                    out.append(res)
+            except Exception as e:
+                log("⚠️ OCR (%s%s) 识别失败: %s" % (prefix, name, e))
+
+    run_engines(img_bytes, "")
+    inv = invert_captcha_image(img_bytes)
+    if inv:
+        run_engines(inv, "inv-", skip_beta=True)
     if expected_len:
         try:
             exp = int(expected_len)
@@ -1014,39 +1037,71 @@ def renew_one(sb, sid):
             raise RuntimeError(last_err)
         log("🧩 验证码 challenge=%s 长度=%s 候选=%s" % (cid, expected, cands))
 
-        for idx, ans in enumerate(cands[:3], 1):
-            try:
-                js_fill(sb, "#renewCaptchaAnswer", ans)
-            except Exception as e:
-                log("⚠️ 填写验证码输入框失败: %s" % e)
-            log("🖱️ 提交验证码 %d/%d: %r" % (idx, min(len(cands), 3), ans))
-            post_renew(sb, sid, {"captcha_challenge_id": cid, "captcha_answer": ans})
-            ev = wait_renew_event(sb, consumed, 30, "验证码响应")
-            if not ev:
-                shot(sb, "renew-captcha-no-response-%s-r%d" % (sid, rnd))
-                last_err = "验证码提交无响应"
+        try:
+            time.sleep(2.0)
+        except Exception:
+            pass
+        attempts_left = 3
+        stop_cands = False
+        for ans in cands:
+            if stop_cands or attempts_left <= 0:
                 break
-            consumed += 1
-            status = ev.get("status")
-            body = ev.get("body")
-            log("📡 验证码接口返回: %s %s" % (status, renew_body_summary(body)))
-            if isinstance(body, dict) and body.get("success") is True:
-                log("✅ 续期成功: %s" % (body.get("message") or "ok"))
-                return True
-            if isinstance(body, dict):
-                last_err = body.get("error") or body.get("message") or renew_body_summary(body)
-                if body.get("challenge_exhausted"):
-                    log("⚠️ 验证码尝试次数耗尽")
+            throttle_retries = 0
+            while True:
+                try:
+                    js_fill(sb, "#renewCaptchaAnswer", ans)
+                except Exception as e:
+                    log("⚠️ 填写验证码输入框失败: %s" % e)
+                log("🖱️ 提交验证码: %r (剩余尝试 %d)" % (ans, attempts_left))
+                post_renew(sb, sid, {"captcha_challenge_id": cid, "captcha_answer": ans})
+                ev = wait_renew_event(sb, consumed, 30, "验证码响应")
+                if not ev:
+                    shot(sb, "renew-captcha-no-response-%s-r%d" % (sid, rnd))
+                    last_err = "验证码提交无响应"
+                    stop_cands = True
                     break
-                rem = body.get("attempts_remaining")
-                if rem is not None:
-                    try:
-                        if int(rem) <= 0:
-                            break
-                    except Exception:
-                        pass
-            else:
-                last_err = "HTTP %s %s" % (status, renew_body_summary(body))
+                consumed += 1
+                status = ev.get("status")
+                body = ev.get("body")
+                log("📡 验证码接口返回: %s %s" % (status, renew_body_summary(body)))
+                if isinstance(body, dict) and body.get("success") is True:
+                    log("✅ 续期成功: %s" % (body.get("message") or "ok"))
+                    return True
+                err = ""
+                if isinstance(body, dict):
+                    err = body.get("error") or body.get("message") or renew_body_summary(body)
+                else:
+                    err = "HTTP %s %s" % (status, renew_body_summary(body))
+                last_err = err or last_err
+                low = str(err).lower()
+                if status == 429 or "take a moment" in low or "complete the challenge" in low:
+                    throttle_retries += 1
+                    if throttle_retries <= 4:
+                        log("⏳ 服务器限速，等待 3s 后重试同一答案")
+                        time.sleep(3.0)
+                        continue
+                    log("⚠️ 验证码提交持续被限速")
+                    stop_cands = True
+                    break
+                attempts_left -= 1
+                if isinstance(body, dict):
+                    rem = body.get("attempts_remaining")
+                    if rem is not None:
+                        try:
+                            attempts_left = min(attempts_left, max(0, int(rem)))
+                        except Exception:
+                            pass
+                    if body.get("challenge_exhausted") is True:
+                        attempts_left = 0
+                if attempts_left <= 0:
+                    log("⚠️ 验证码尝试次数耗尽")
+                    stop_cands = True
+                    break
+                log("↩️ 答案不正确，保持同一挑战等待下一候选")
+                try:
+                    time.sleep(1.5)
+                except Exception:
+                    pass
                 break
         shot(sb, "renew-captcha-failed-%s-r%d" % (sid, rnd))
         log("⚠️ 第 %d 轮未成功: %s" % (rnd, last_err))
