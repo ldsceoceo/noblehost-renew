@@ -239,10 +239,36 @@ if (!t && c) {
     if (i && i.value && i.value.length > 20) t = i.value;
 }
 if (!t) {
-    var all = document.querySelectorAll('input[name="cf-turnstile-response"]');
+    var all = document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
     for (var k = 0; k < all.length; k++) {
         if (all[k].value && all[k].value.length > 20) { t = all[k].value; break; }
     }
+}
+if (!t) {
+    var seen = [];
+    var found = '';
+    function scan(node, dep) {
+        if (found || !node || dep > 40) return;
+        var tag = (node.tagName || '').toUpperCase();
+        if ((tag === 'INPUT' || tag === 'TEXTAREA') && (node.name === 'cf-turnstile-response' || node.id === 'cf-turnstile-response')) {
+            if (node.value && node.value.length > 20) { found = node.value; return; }
+        }
+        var sr = null;
+        try { sr = node.shadowRoot; } catch(e) {}
+        if (sr && seen.indexOf(sr) < 0) { seen.push(sr); scan(sr, dep + 1); }
+        var kids = node.children;
+        if (kids) {
+            for (var i = 0; i < kids.length && !found; i++) scan(kids[i], dep + 1);
+        }
+    }
+    try { scan(document, 0); } catch(e) {}
+    try {
+        var caps = window.__nh_shadows || [];
+        for (var m = 0; m < caps.length && !found; m++) {
+            if (seen.indexOf(caps[m]) < 0) { seen.push(caps[m]); scan(caps[m], 0); }
+        }
+    } catch(e) {}
+    t = found;
 }
 return t;
 """ % (container,)
@@ -321,33 +347,118 @@ def wait_js(sb, script, timeout, label):
     return False
 
 
+JS_SHADOW_HOOK = """
+if (window.__nh_shadow_hooked) return 'already';
+window.__nh_shadow_hooked = true;
+window.__nh_shadows = [];
+try {
+    var orig = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function(init) {
+        var root = orig.apply(this, arguments);
+        try { window.__nh_shadows.push(root); } catch(e) {}
+        return root;
+    };
+} catch(e) {}
+return 'ok';
+"""
+
+
+JS_CF_DIAG = """
+var out = {modal: false, iframes: 0, shadows: 0, captured: 0, visible: []};
+try { out.modal = !!document.querySelector('#renewModal'); } catch(e) {}
+var seenRoots = [];
+var seenFrames = [];
+function walk(node, dep) {
+    if (!node || dep > 40) return;
+    var tag = (node.tagName || '').toUpperCase();
+    if (tag === 'IFRAME' && seenFrames.indexOf(node) < 0) {
+        seenFrames.push(node);
+        out.iframes++;
+        var r = node.getBoundingClientRect();
+        if (r && r.width >= 8 && r.height >= 8) {
+            out.visible.push({w: Math.round(r.width), h: Math.round(r.height), x: Math.round(r.left), y: Math.round(r.top), src: (node.src || '').slice(0, 80)});
+        }
+    }
+    var sr = null;
+    try { sr = node.shadowRoot; } catch(e) {}
+    if (sr && seenRoots.indexOf(sr) < 0) {
+        seenRoots.push(sr);
+        out.shadows++;
+        walk(sr, dep + 1);
+    }
+    var kids = node.children;
+    if (kids) {
+        for (var i = 0; i < kids.length; i++) walk(kids[i], dep + 1);
+    } else if (node.childNodes) {
+        for (var j = 0; j < node.childNodes.length; j++) {
+            if (node.childNodes[j].nodeType === 1) walk(node.childNodes[j], dep + 1);
+        }
+    }
+}
+try { walk(document, 0); } catch(e) {}
+try {
+    var caps = window.__nh_shadows || [];
+    out.captured = caps.length;
+    for (var k = 0; k < caps.length; k++) {
+        if (seenRoots.indexOf(caps[k]) < 0) {
+            seenRoots.push(caps[k]);
+            out.shadows++;
+            walk(caps[k], 0);
+        }
+    }
+} catch(e) {}
+return JSON.stringify(out);
+"""
+
+
 JS_CF_RECT = """
 var sel = %r;
 var scope = null;
 try { if (sel) scope = document.querySelector(sel); } catch(e) {}
-function nhIframes(root) {
-    var out = [];
-    if (!root) return out;
-    var fs = [];
-    if (root.tagName === 'IFRAME') fs = [root];
-    else if (root.querySelectorAll) fs = Array.prototype.slice.call(root.querySelectorAll('iframe'));
-    for (var i = 0; i < fs.length; i++) {
-        var f = fs[i];
-        var r = f.getBoundingClientRect();
-        if (!r || r.width < 8 || r.height < 8) continue;
-        var cs = window.getComputedStyle(f);
-        if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) continue;
-        out.push({f: f, r: r});
+var seenFrames = [];
+var seenRoots = [];
+function collect(node, out, dep) {
+    if (!node || dep > 40) return;
+    var tag = (node.tagName || '').toUpperCase();
+    if (tag === 'IFRAME' && seenFrames.indexOf(node) < 0) {
+        seenFrames.push(node);
+        var r = node.getBoundingClientRect();
+        if (r && r.width >= 8 && r.height >= 8) {
+            var cs = window.getComputedStyle(node);
+            if (cs && cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') !== 0) {
+                out.push({f: node, r: r});
+            }
+        }
     }
-    return out;
+    var sr = null;
+    try { sr = node.shadowRoot; } catch(e) {}
+    if (sr && seenRoots.indexOf(sr) < 0) {
+        seenRoots.push(sr);
+        collect(sr, out, dep + 1);
+    }
+    var kids = node.children;
+    if (kids) {
+        for (var i = 0; i < kids.length; i++) collect(kids[i], out, dep + 1);
+    } else if (node.childNodes) {
+        for (var j = 0; j < node.childNodes.length; j++) {
+            if (node.childNodes[j].nodeType === 1) collect(node.childNodes[j], out, dep + 1);
+        }
+    }
 }
-var list = nhIframes(scope);
+var list = [];
+if (scope) collect(scope, list, 0);
 if (!list.length) {
-    var modal = document.querySelector('#renewModal');
-    if (modal && modal !== scope) list = nhIframes(modal);
+    var caps = [];
+    try { caps = window.__nh_shadows || []; } catch(e) {}
+    for (var k = 0; k < caps.length; k++) {
+        if (seenRoots.indexOf(caps[k]) < 0) {
+            seenRoots.push(caps[k]);
+            collect(caps[k], list, 0);
+        }
+    }
 }
 if (!list.length) {
-    list = nhIframes(document);
+    collect(document, list, 0);
     var cf = list.filter(function(x){
         var s = (x.f.src || '') + ' ' + (x.f.name || '') + ' ' + (x.f.id || '');
         try {
@@ -370,6 +481,14 @@ var best = list[0];
 var r = best.r;
 return JSON.stringify({x:r.left,y:r.top,w:r.width,h:r.height,iw:window.innerWidth,ih:window.innerHeight,dpr:window.devicePixelRatio||1,src:(best.f.src||'').slice(0,120),n:list.length});
 """
+
+
+def install_shadow_hook(sb):
+    try:
+        r = sb.execute_script(JS_SHADOW_HOOK)
+        log("🪝 shadowRoot 钩子: %s" % (r or "?"))
+    except Exception as e:
+        log("⚠️ 安装 shadowRoot 钩子失败: %s" % e)
 
 
 def activate_window():
@@ -400,38 +519,87 @@ def activate_window():
         return False
 
 
-def click_cf_box(sb, container, label):
+def cdp_click(sb, vx, vy):
+    x = int(round(vx))
+    y = int(round(vy))
+    sb.driver.execute_cdp_cmd(
+        "Input.dispatchMouseEvent",
+        {"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1},
+    )
+    time.sleep(0.09)
+    sb.driver.execute_cdp_cmd(
+        "Input.dispatchMouseEvent",
+        {"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1},
+    )
+
+
+def click_cf_box(sb, container, label, attempt=1):
     try:
         raw = sb.execute_script(JS_CF_RECT % container)
     except Exception as e:
         log("⚠️ 读取 Turnstile 位置失败: %s" % e)
-        return False
-    if not raw:
-        log("⚠️ 未找到 Turnstile iframe: %s" % container)
-        return False
-    try:
-        r = json.loads(raw)
-    except Exception:
-        log("⚠️ Turnstile 位置解析失败: %r" % (raw,))
-        return False
-    if r.get("w", 0) < 8 or r.get("h", 0) < 8:
-        log("⚠️ Turnstile iframe 尺寸异常: %s" % raw)
-        return False
+        raw = ""
+    r = None
+    if raw:
+        try:
+            r = json.loads(raw)
+        except Exception:
+            log("⚠️ Turnstile 位置解析失败: %r" % (raw,))
+            r = None
+    if r is None or r.get("w", 0) < 8 or r.get("h", 0) < 8:
+        diag = ""
+        try:
+            diag = sb.execute_script(JS_CF_DIAG) or ""
+        except Exception as e:
+            diag = "diag_err=%s" % e
+        try:
+            dims = json.loads(sb.execute_script("return JSON.stringify({iw: window.innerWidth, ih: window.innerHeight});"))
+            iw = float(dims.get("iw") or 0)
+            ih = float(dims.get("ih") or 0)
+        except Exception as e:
+            log("⚠️ 读取视口尺寸失败: %s" % e)
+            return False
+        if iw < 100 or ih < 100:
+            log("⚠️ 视口尺寸异常: %sx%s" % (iw, ih))
+            return False
+        vx = iw / 2.0 - 129.5
+        vy = ih / 2.0 - 2.5
+        log("⚠️ 未找到 Turnstile iframe (%s)，改用居中坐标兜底 viewport=(%.1f, %.1f) diag=%s" % (container, vx, vy, diag))
+    else:
+        iw = float(r.get("iw") or 0)
+        ih = float(r.get("ih") or 0)
+        vx = float(r["x"]) + min(float(r["w"]) * 0.07, 22.0)
+        vy = float(r["y"]) + float(r["h"]) * 0.5
+        log("🎯 Turnstile iframe (%s): rect=%s" % (label, raw))
+    if iw <= 0 or ih <= 0:
+        try:
+            dims = json.loads(sb.execute_script("return JSON.stringify({iw: window.innerWidth, ih: window.innerHeight});"))
+            iw = float(dims.get("iw") or iw)
+            ih = float(dims.get("ih") or ih)
+        except Exception:
+            pass
+    if attempt % 2 == 1:
+        log("🖱️ Turnstile CDP点击 #%d (%s): viewport=(%.1f, %.1f)" % (attempt, label, vx, vy))
+        try:
+            cdp_click(sb, vx, vy)
+            return True
+        except Exception as e:
+            log("⚠️ CDP 点击异常，改用 PyAutoGUI: %s" % e)
     try:
         win = sb.driver.get_window_rect()
-        sx = float(win["x"]) + float(r["x"]) + float(r["w"]) * (32.0 / 300.0)
-        sy = float(win["y"]) + float(win["height"]) - float(r.get("ih") or 0) + float(r["y"]) + float(r["h"]) * 0.5
+        sx = float(win["x"]) + vx
+        sy = float(win["y"]) + float(win["height"]) - ih + vy
     except Exception as e:
-        log("⚠️ 计算 Turnstile 坐标失败: %s" % e)
+        log("⚠️ 计算 PyAutoGUI 坐标失败: %s" % e)
         return False
-    log("🖱️ Turnstile 点击 (%s): (%.0f, %.0f) rect=%s win=%s" % (label, sx, sy, raw, win))
+    log("🖱️ Turnstile PyAutoGUI点击 #%d (%s): screen=(%.1f, %.1f) viewport=(%.1f, %.1f) win=%s" % (attempt, label, sx, sy, vx, vy, win))
     activate_window()
     try:
         sb.driver.disconnect()
     except Exception as e:
         log("⚠️ disconnect 异常: %s" % e)
     try:
-        sb.driver.uc_gui_click_x_y(sx, sy, timeframe=0.3)
+        sb.driver.uc_gui_click_x_y(int(round(sx)), int(round(sy)), timeframe=0.3)
         return True
     except Exception as e:
         log("⚠️ 坐标点击异常: %s" % e)
@@ -464,7 +632,7 @@ def solve_turnstile(sb, container, label, timeout=120):
             except Exception:
                 pass
             log("🖱️ 第 %d 次点击验证框 (%s)" % (attempts, label))
-            clicked = click_cf_box(sb, container, label)
+            clicked = click_cf_box(sb, container, label, attempt=attempts)
             if not clicked:
                 try:
                     sb.uc_gui_click_captcha()
@@ -750,6 +918,7 @@ def post_renew(sb, sid, payload):
 
 def renew_one(sb, sid):
     log("\n🔄 续期服务器 %s" % sid)
+    install_shadow_hook(sb)
     sb.execute_script(JS_HOOK_FETCH)
     consumed = 0
     last_err = "未知错误"
@@ -760,6 +929,7 @@ def renew_one(sb, sid):
                 sb.uc_open_with_reconnect(BASE_URL + "/", reconnect_time=4)
                 wait_js(sb, JS_HAS_DASH, SHIELD_TIMEOUT, "重载仪表盘")
                 dismiss_overlays(sb)
+                install_shadow_hook(sb)
                 sb.execute_script(JS_HOOK_FETCH)
                 consumed = 0
             except Exception as e:
