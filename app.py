@@ -841,10 +841,40 @@ def invert_captcha_image(img_bytes):
         return b""
 
 
-def recognize_captcha(img_bytes, expected_len=None):
-    out = []
+def captcha_variants(img_bytes):
+    variants = [("", img_bytes, False)]
+    inv = invert_captcha_image(img_bytes)
+    if inv:
+        variants.append(("inv-", inv, True))
+    try:
+        import cv2
+        import numpy as np
+        arr = np.frombuffer(img_bytes, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is not None and bgr.size > 0:
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+            ok, buf = cv2.imencode(".png", cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR))
+            if ok:
+                variants.append(("clahe-", buf.tobytes(), False))
+            ok, buf = cv2.imencode(".png", cv2.cvtColor(255 - clahe, cv2.COLOR_GRAY2BGR))
+            if ok:
+                variants.append(("clahe-inv-", buf.tobytes(), True))
+            up = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            _, otsu = cv2.threshold(up, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            ok, buf = cv2.imencode(".png", cv2.cvtColor(otsu, cv2.COLOR_GRAY2BGR))
+            if ok:
+                variants.append(("up2-otsu-", buf.tobytes(), False))
+    except Exception as e:
+        log("⚠️ 验证码图像预处理失败: %s" % e)
+    return variants
 
-    def run_engines(data, prefix, skip_beta=False):
+
+def recognize_captcha(img_bytes, expected_len=None):
+    counts = {}
+    order = {}
+    seq = 0
+    for prefix, data, skip_beta in captcha_variants(img_bytes):
         for name, eng in ocr_engines():
             if skip_beta and name == "beta":
                 continue
@@ -857,15 +887,15 @@ def recognize_captcha(img_bytes, expected_len=None):
                     res = res.get("text") or ""
                 res = str(res).strip()
                 log("🔤 OCR %s%s -> %r" % (prefix, name, res))
-                if res and res not in out:
-                    out.append(res)
+                if res:
+                    if res not in counts:
+                        counts[res] = 0
+                        order[res] = seq
+                        seq += 1
+                    counts[res] += 1
             except Exception as e:
                 log("⚠️ OCR (%s%s) 识别失败: %s" % (prefix, name, e))
-
-    run_engines(img_bytes, "")
-    inv = invert_captcha_image(img_bytes)
-    if inv:
-        run_engines(inv, "inv-", skip_beta=True)
+    out = list(counts.keys())
     if expected_len:
         try:
             exp = int(expected_len)
@@ -874,6 +904,9 @@ def recognize_captcha(img_bytes, expected_len=None):
                 out = matched
         except Exception:
             pass
+    out.sort(key=lambda s: (-counts.get(s, 0), order.get(s, 1 << 30)))
+    if out:
+        log("🗳️ OCR 投票: %s" % ", ".join("%r×%d" % (s, counts[s]) for s in out[:5]))
     return out
 
 
