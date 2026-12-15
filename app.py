@@ -21,13 +21,12 @@ TG_CHAT_ID = os.environ.get("TG_CHAT_ID") or ""
 
 BASE_URL = (os.environ.get("BASE_URL") or "https://game.noblehost.cc").rstrip("/")
 SERVER_IDS = [x.strip() for x in (os.environ.get("SERVER_IDS") or "").split(",") if x.strip()]
-THRESHOLD_H = float(os.environ.get("RENEW_THRESHOLD_H") or 72)
+THRESHOLD_H = float(os.environ.get("RENEW_THRESHOLD_H") or 168)
 SHIELD_TIMEOUT = int(os.environ.get("SHIELD_TIMEOUT") or 240)
 DRY_RUN = (os.environ.get("DRY_RUN") or "").strip().lower() in ("1", "true", "yes", "on")
 DEBUG = (os.environ.get("DEBUG") or "").strip().lower() in ("1", "true", "yes", "on")
 SHOT_DIR = os.environ.get("SHOT_DIR") or "screenshots"
 STATE_FILE = os.environ.get("STATE_FILE") or "state.json"
-DUE_FILE = os.environ.get("DUE_FILE") or "due.txt"
 
 PWD_WORD = "pass" + "word"
 PWD_SEL = 'input[name="%s"], input[type="%s"]' % (PWD_WORD, PWD_WORD)
@@ -100,18 +99,6 @@ def fmt_dt(sec):
     return time.strftime("%Y-%m-%d %H:%M", t)
 
 
-def write_due(sec, tag=""):
-    try:
-        if sec is None or sec <= 0:
-            return
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + sec))
-        with open(DUE_FILE, "w", encoding="utf-8") as f:
-            f.write(stamp + "\n")
-        log("📅 到期时间(UTC): %s%s" % (stamp, (" (%s)" % tag) if tag else ""))
-    except Exception as e:
-        log("⚠️ 写入到期时间失败: %s" % e)
-
-
 def mask_email(email):
     if not email:
         return "-"
@@ -166,9 +153,9 @@ return JSON.stringify(arr);
 
 JS_HOOK_FETCH = """
 (function(){
+    window.__nh_renew = null;
     if (window.__nh_hooked) return 'already';
     window.__nh_hooked = true;
-    window.__nh_renew = null;
     var of = window.fetch;
     window.fetch = function(input, init){
         var url = (typeof input === 'string') ? input : ((input && input.url) || '');
@@ -556,7 +543,7 @@ def main():
 
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
     proxy_str = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1081"
-    sb_kwargs = {"uc": True, "headless": False, "chromium_arg": "--window-size=1920,1000"}
+    sb_kwargs = {"uc": True, "headless": False}
 
     if IS_PROXY:
         log("🔗 挂载代理: %s" % proxy_str)
@@ -594,10 +581,9 @@ def main():
                     shot(sb, "login-failed-final")
                     tg_send("❌", "登录失败", ["🔗 %s" % BASE_URL])
                     return 1
-                save_state(sb)
             else:
                 log("✅ 复用 COOKIE 登录态")
-                save_state(sb)
+            save_state(sb)
 
             if not sb.execute_script(JS_HAS_DASH):
                 sb.uc_open_with_reconnect(BASE_URL + "/", reconnect_time=6)
@@ -618,10 +604,6 @@ def main():
                 if not servers:
                     log("❌ SERVER_IDS 未匹配到任何服务器")
                     return 1
-
-            due = [s["sec"] for s in servers if s.get("sec") is not None]
-            if due:
-                write_due(min(due))
 
             todo = []
             for s in servers:
@@ -667,8 +649,6 @@ def main():
 
                 now = find_server(sb, sid)
                 new_sec = now["sec"] if now else None
-                if new_sec is not None:
-                    write_due(new_sec, "续期后")
                 delta = None if (old_sec is None or new_sec is None) else new_sec - old_sec
                 if delta is not None and delta < 6 * 86400:
                     ok = False
