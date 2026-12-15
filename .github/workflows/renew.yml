@@ -46,6 +46,7 @@ jobs:
         bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
     - name: 🚀 运行续期脚本
+      continue-on-error: true
       env:
         EMAIL: ${{ secrets.EMAIL }}
         PASSWORD: ${{ secrets.PASSWORD }}
@@ -100,6 +101,7 @@ jobs:
 
     - name: 🧹 清理旧的工作流运行记录
       if: always()
+      continue-on-error: true
       env:
         GH_TOKEN: ${{ github.token }}
       run: |

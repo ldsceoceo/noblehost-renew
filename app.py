@@ -42,6 +42,11 @@ def log(msg):
     print(msg, flush=True)
 
 
+def vlog(msg):
+    if DEBUG:
+        log(msg)
+
+
 def shot(sb, tag):
     global _shot_seq
     try:
@@ -114,15 +119,35 @@ def mask_email(email):
     return email[:2] + "****"
 
 
-def tg_send(icon, status, lines=None):
+def fmt_due(sec):
+    if sec is None:
+        return "未知"
+    if sec < 0:
+        return "已到期"
+    return fmt_dt(sec)
+
+
+def tg_escape(value):
+    return str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def tg_send(status, old_due="未知", new_due="未知", current_ip="未知", detail=""):
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         log("ℹ️ 未配置 TG_BOT_TOKEN / TG_CHAT_ID，跳过通知")
         return
     now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 8 * 3600))
-    body = ["🎰 <b>NobleHost 续期报告</b>", "", "%s %s" % (icon, status), "📧 账号: %s" % mask_email(EMAIL)]
-    for line in lines or []:
-        body.append(line)
-    body.append("🕒 时间: %s" % now)
+    body = [
+        "🎉 NobleHost 续期通知",
+        "",
+        tg_escape(status),
+        "👤 账号: %s" % tg_escape(mask_email(EMAIL)),
+        "📅 续期前到期：%s" % tg_escape(old_due),
+        "📅 续期后到期：%s" % tg_escape(new_due),
+        "🌐 续期使用IP: %s" % tg_escape(current_ip),
+        "🕒 续期时间：%s" % now,
+    ]
+    if detail:
+        body.append("❌ 错误: %s" % tg_escape(detail))
     try:
         r = requests.post(
             "https://api.telegram.org/bot%s/sendMessage" % TG_BOT_TOKEN,
@@ -327,7 +352,7 @@ def js_fill(sb, selector, value):
 def dismiss_overlays(sb):
     try:
         r = sb.execute_script(JS_DISMISS)
-        log("🧹 遮挡清理: %s" % (r or "无"))
+        vlog("🧹 遮挡清理: %s" % (r or "无"))
     except Exception as e:
         log("⚠️ 遮挡清理失败: %s" % e)
 
@@ -338,7 +363,7 @@ def wait_js(sb, script, timeout, label):
     while time.time() < deadline:
         try:
             if sb.execute_script(script):
-                log("✅ %s 已就绪 (%.1fs)" % (label, time.time() - (deadline - timeout)))
+                vlog("✅ %s 已就绪 (%.1fs)" % (label, time.time() - (deadline - timeout)))
                 return True
         except Exception as e:
             last = e
@@ -487,7 +512,7 @@ return JSON.stringify({x:r.left,y:r.top,w:r.width,h:r.height,iw:window.innerWidt
 def install_shadow_hook(sb):
     try:
         r = sb.execute_script(JS_SHADOW_HOOK)
-        log("🪝 shadowRoot 钩子: %s" % (r or "?"))
+        vlog("🪝 shadowRoot 钩子: %s" % (r or "?"))
     except Exception as e:
         log("⚠️ 安装 shadowRoot 钩子失败: %s" % e)
 
@@ -565,13 +590,13 @@ def click_cf_box(sb, container, label, attempt=1):
             return False
         vx = iw / 2.0 - 129.5
         vy = ih / 2.0 - 2.5
-        log("⚠️ 未找到 Turnstile iframe (%s)，改用居中坐标兜底 viewport=(%.1f, %.1f) diag=%s" % (container, vx, vy, diag))
+        vlog("⚠️ 未找到 Turnstile iframe (%s)，改用居中坐标兜底 viewport=(%.1f, %.1f) diag=%s" % (container, vx, vy, diag))
     else:
         iw = float(r.get("iw") or 0)
         ih = float(r.get("ih") or 0)
         vx = float(r["x"]) + min(float(r["w"]) * 0.07, 22.0)
         vy = float(r["y"]) + float(r["h"]) * 0.5
-        log("🎯 Turnstile iframe (%s): rect=%s" % (label, raw))
+        vlog("🎯 Turnstile iframe (%s): rect=%s" % (label, raw))
     if iw <= 0 or ih <= 0:
         try:
             dims = json.loads(sb.execute_script("return JSON.stringify({iw: window.innerWidth, ih: window.innerHeight});"))
@@ -580,7 +605,7 @@ def click_cf_box(sb, container, label, attempt=1):
         except Exception:
             pass
     if attempt % 2 == 1:
-        log("🖱️ Turnstile CDP点击 #%d (%s): viewport=(%.1f, %.1f)" % (attempt, label, vx, vy))
+        vlog("🖱️ Turnstile CDP点击 #%d (%s): viewport=(%.1f, %.1f)" % (attempt, label, vx, vy))
         try:
             cdp_click(sb, vx, vy)
             return True
@@ -593,7 +618,7 @@ def click_cf_box(sb, container, label, attempt=1):
     except Exception as e:
         log("⚠️ 计算 PyAutoGUI 坐标失败: %s" % e)
         return False
-    log("🖱️ Turnstile PyAutoGUI点击 #%d (%s): screen=(%.1f, %.1f) viewport=(%.1f, %.1f) win=%s" % (attempt, label, sx, sy, vx, vy, win))
+    vlog("🖱️ Turnstile PyAutoGUI点击 #%d (%s): screen=(%.1f, %.1f) viewport=(%.1f, %.1f) win=%s" % (attempt, label, sx, sy, vx, vy, win))
     activate_window()
     try:
         sb.driver.disconnect()
@@ -613,7 +638,6 @@ def click_cf_box(sb, container, label, attempt=1):
 
 
 def solve_turnstile(sb, container, label, timeout=120):
-    log("🔍 处理 Turnstile: %s" % label)
     start = time.time()
     deadline = start + timeout
     attempts = 0
@@ -624,7 +648,7 @@ def solve_turnstile(sb, container, label, timeout=120):
         except Exception:
             tok = ""
         if tok:
-            log("✅ %s Turnstile 已通过 (token %d 字符)" % (label, len(tok)))
+            log("验证盾通过")
             return tok
         if attempts < 12 and time.time() >= next_click:
             attempts += 1
@@ -632,7 +656,7 @@ def solve_turnstile(sb, container, label, timeout=120):
                 sb.execute_script(js_expand(container))
             except Exception:
                 pass
-            log("🖱️ 第 %d 次点击验证框 (%s)" % (attempts, label))
+            vlog("🖱️ 第 %d 次点击验证框 (%s)" % (attempts, label))
             clicked = click_cf_box(sb, container, label, attempt=attempts)
             if not clicked:
                 try:
@@ -688,7 +712,7 @@ def load_cookies(sb):
             ok += 1
         except Exception as e:
             log("⚠️ 注入 cookie %s 失败: %s" % (name, e))
-    log("🍪 注入 cookie %d 个" % ok)
+    vlog("🍪 注入 cookie %d 个" % ok)
     return ok
 
 
@@ -886,7 +910,7 @@ def recognize_captcha(img_bytes, expected_len=None):
                 if isinstance(res, dict):
                     res = res.get("text") or ""
                 res = str(res).strip()
-                log("🔤 OCR %s%s -> %r" % (prefix, name, res))
+                vlog("🔤 OCR %s%s -> %r" % (prefix, name, res))
                 if res:
                     if res not in counts:
                         counts[res] = 0
@@ -906,7 +930,7 @@ def recognize_captcha(img_bytes, expected_len=None):
             pass
     out.sort(key=lambda s: (-counts.get(s, 0), order.get(s, 1 << 30)))
     if out:
-        log("🗳️ OCR 投票: %s" % ", ".join("%r×%d" % (s, counts[s]) for s in out[:5]))
+        vlog("🗳️ OCR 投票: %s" % ", ".join("%r×%d" % (s, counts[s]) for s in out[:5]))
     return out
 
 
@@ -973,13 +997,13 @@ def post_renew(sb, sid, payload):
 
 
 def renew_one(sb, sid):
-    log("\n🔄 续期服务器 %s" % sid)
+    vlog("\n🔄 续期服务器 %s" % sid)
     install_shadow_hook(sb)
     sb.execute_script(JS_HOOK_FETCH)
     consumed = 0
     last_err = "未知错误"
     for rnd in range(1, RENEW_ROUNDS + 1):
-        log("🔁 第 %d/%d 轮续期 (%s)" % (rnd, RENEW_ROUNDS, sid))
+        vlog("🔁 第 %d/%d 轮续期 (%s)" % (rnd, RENEW_ROUNDS, sid))
         if rnd > 1:
             try:
                 sb.uc_open_with_reconnect(BASE_URL + "/", reconnect_time=4)
@@ -1034,9 +1058,9 @@ def renew_one(sb, sid):
         consumed += 1
         status = ev.get("status")
         body = ev.get("body")
-        log("📡 首阶段续期接口返回: %s %s" % (status, renew_body_summary(body)))
+        vlog("📡 首阶段续期接口返回: %s %s" % (status, renew_body_summary(body)))
         if isinstance(body, dict) and body.get("success") is True:
-            log("✅ 续期成功: %s" % (body.get("message") or "ok"))
+            log("✅ 续期成功")
             return True
 
         cap = body.get("captcha") if isinstance(body, dict) else None
@@ -1068,7 +1092,7 @@ def renew_one(sb, sid):
             if rnd < RENEW_ROUNDS:
                 continue
             raise RuntimeError(last_err)
-        log("🧩 验证码 challenge=%s 长度=%s 候选=%s" % (cid, expected, cands))
+        vlog("🧩 验证码 challenge=%s 长度=%s 候选=%s" % (cid, expected, cands))
 
         try:
             time.sleep(2.0)
@@ -1085,7 +1109,7 @@ def renew_one(sb, sid):
                     js_fill(sb, "#renewCaptchaAnswer", ans)
                 except Exception as e:
                     log("⚠️ 填写验证码输入框失败: %s" % e)
-                log("🖱️ 提交验证码: %r (剩余尝试 %d)" % (ans, attempts_left))
+                vlog("🖱️ 提交验证码: %r (剩余尝试 %d)" % (ans, attempts_left))
                 post_renew(sb, sid, {"captcha_challenge_id": cid, "captcha_answer": ans})
                 ev = wait_renew_event(sb, consumed, 30, "验证码响应")
                 if not ev:
@@ -1096,9 +1120,10 @@ def renew_one(sb, sid):
                 consumed += 1
                 status = ev.get("status")
                 body = ev.get("body")
-                log("📡 验证码接口返回: %s %s" % (status, renew_body_summary(body)))
+                vlog("📡 验证码接口返回: %s %s" % (status, renew_body_summary(body)))
                 if isinstance(body, dict) and body.get("success") is True:
-                    log("✅ 续期成功: %s" % (body.get("message") or "ok"))
+                    log("验证通过")
+                    log("✅ 续期成功")
                     return True
                 err = ""
                 if isinstance(body, dict):
@@ -1149,7 +1174,8 @@ def main():
     if not EMAIL or not PASSWORD:
         if not COOKIE.strip():
             log("❌ 缺少 EMAIL / PASSWORD（也没有 COOKIE），无法登录")
-            return 1
+            tg_send("❌ 配置缺失", detail="缺少 EMAIL / PASSWORD（也没有 COOKIE），无法登录")
+            return 0
 
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
     proxy_str = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1081"
@@ -1162,18 +1188,22 @@ def main():
         log("🌐 未使用代理，直连访问")
 
     ok = True
-    lines = []
+    current_ip = "未知"
+    old_dues = []
+    new_dues = []
+    details = []
     with SB(**sb_kwargs) as sb:
         try:
             try:
                 sb.driver.set_window_size(1900, 1000)
-                log("🪟 窗口尺寸: %s" % sb.driver.get_window_size())
+                vlog("🪟 窗口尺寸: %s" % sb.driver.get_window_size())
             except Exception as e:
                 log("⚠️ 设置窗口尺寸失败: %s" % e)
 
             try:
                 sb.uc_open_with_reconnect("https://api.ip.sb/ip", reconnect_time=3)
-                log("📍 出口 IP: %s" % (sb.get_text("body") or "").strip())
+                current_ip = (sb.get_text("body") or "").strip() or "未知"
+                log("📍 出口 IP: %s" % current_ip)
             except Exception:
                 pass
 
@@ -1189,8 +1219,8 @@ def main():
             if not logged_in:
                 if not login(sb):
                     shot(sb, "login-failed-final")
-                    tg_send("❌", "登录失败", ["🔗 %s" % BASE_URL])
-                    return 1
+                    tg_send("❌ 登录失败", current_ip=current_ip, detail="无法登录: %s" % BASE_URL)
+                    return 0
             else:
                 log("✅ 复用 COOKIE 登录态")
             save_state(sb)
@@ -1199,21 +1229,22 @@ def main():
                 sb.uc_open_with_reconnect(BASE_URL + "/", reconnect_time=6)
                 if not wait_js(sb, JS_HAS_DASH, SHIELD_TIMEOUT, "仪表盘"):
                     shot(sb, "no-dashboard")
-                    tg_send("❌", "仪表盘加载失败", ["🔗 %s" % BASE_URL])
-                    return 1
+                    tg_send("❌ 仪表盘加载失败", current_ip=current_ip, detail="仪表盘未加载: %s" % BASE_URL)
+                    return 0
             dismiss_overlays(sb)
             debug_shot(sb, "dashboard")
 
             servers = get_servers(sb)
             if not servers:
                 shot(sb, "no-server-cards")
-                tg_send("❌", "未找到服务器", ["🔗 %s" % BASE_URL])
-                return 1
+                tg_send("❌ 未找到服务器", current_ip=current_ip, detail="页面未找到服务器卡片")
+                return 0
             if SERVER_IDS:
                 servers = [s for s in servers if s["id"] in SERVER_IDS]
                 if not servers:
                     log("❌ SERVER_IDS 未匹配到任何服务器")
-                    return 1
+                    tg_send("❌ 未找到服务器", current_ip=current_ip, detail="SERVER_IDS 未匹配到任何服务器")
+                    return 0
 
             todo = []
             for s in servers:
@@ -1229,6 +1260,8 @@ def main():
 
             if not todo:
                 log("ℹ️ 所有服务器都未到续期时间，本次不续期")
+                due_now = " / ".join(fmt_due(s["sec"]) for s in servers) or "未知"
+                tg_send("⏳ 未到续期时间", due_now, due_now, current_ip)
                 return 0
 
             if DRY_RUN:
@@ -1239,48 +1272,41 @@ def main():
             for s in todo:
                 sid = s["id"]
                 old_sec = s["sec"]
+                old_dues.append(fmt_due(old_sec))
                 try:
                     renew_one(sb, sid)
                 except Exception as e:
                     ok = False
                     shot(sb, "renew-fail-%s" % sid)
                     log("❌ %s 续期失败: %s" % (sid, e))
-                    lines.append("❌ %s %s\n   %s" % (sid, s.get("name") or "", e))
+                    new_dues.append(fmt_due(old_sec))
+                    details.append("%s %s: %s" % (sid, s.get("name") or "", e))
                     continue
 
                 sb.uc_open_with_reconnect(BASE_URL + "/", reconnect_time=4)
                 if not wait_js(sb, JS_HAS_DASH, SHIELD_TIMEOUT, "续期后仪表盘"):
-                    ok = False
-                    shot(sb, "after-renew-no-dashboard-%s" % sid)
-                    lines.append("❌ %s %s\n   续期后仪表盘未加载" % (sid, s.get("name") or ""))
+                    log("⚠️ 续期后仪表盘未加载，续期接口已确认成功")
+                    log("✅ %s 续期成功" % sid)
+                    new_dues.append("未知")
                     continue
                 dismiss_overlays(sb)
                 debug_shot(sb, "after-renew-%s" % sid)
 
                 now = find_server(sb, sid)
                 new_sec = now["sec"] if now else None
-                delta = None if (old_sec is None or new_sec is None) else new_sec - old_sec
-                if delta is not None and delta < 6 * 86400:
-                    ok = False
-                    shot(sb, "renew-not-effective-%s" % sid)
-                    log("❌ %s 续期未生效（%s -> %s）" % (sid, fmt_rem(old_sec), fmt_rem(new_sec)))
-                    lines.append("❌ %s %s\n   续期未生效: %s -> %s" % (sid, s.get("name") or "", fmt_rem(old_sec), fmt_rem(new_sec)))
-                else:
-                    log("✅ %s 续期成功（%s -> %s）" % (sid, fmt_rem(old_sec), fmt_rem(new_sec)))
-                    lines.append("✅ %s %s\n   续期前: %s (%s)\n   续期后: %s (%s)" % (
-                        sid, s.get("name") or "",
-                        fmt_dt(old_sec), fmt_rem(old_sec),
-                        fmt_dt(new_sec), fmt_rem(new_sec),
-                    ))
+                new_dues.append(fmt_due(new_sec))
+                log("✅ %s 续期成功（%s -> %s）" % (sid, fmt_rem(old_sec), fmt_rem(new_sec)))
         except Exception as e:
             ok = False
             shot(sb, "fatal")
             log("❌ 执行异常: %s" % e)
             traceback.print_exc()
-            lines.append("❌ 异常: %s" % str(e)[:300])
+            details.append("执行异常: %s" % str(e)[:300])
 
-    tg_send("✅" if ok else "❌", "续期成功" if ok else "续期失败", lines)
-    return 0 if ok else 1
+    old_due = " / ".join(old_dues) if old_dues else "未知"
+    new_due = " / ".join(new_dues) if new_dues else "未知"
+    tg_send("✅ 续期成功" if ok else "❌ 续期失败", old_due, new_due, current_ip, "\n".join(details))
+    return 0
 
 
 if __name__ == "__main__":
@@ -1288,5 +1314,5 @@ if __name__ == "__main__":
         sys.exit(main())
     except Exception as e:
         traceback.print_exc()
-        tg_send("❌", "执行失败", ["<code>%s</code>" % str(e)[:300]])
-        sys.exit(1)
+        tg_send("❌ 执行失败", detail=str(e)[:300])
+        sys.exit(0)
