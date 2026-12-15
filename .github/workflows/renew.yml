@@ -2,7 +2,7 @@ name: NobleHost Auto Renew
 
 on:
   schedule:
-  - cron: '30 22 */6 * *'  # 每月 1/7/13/19/25/31 日 UTC 22:30（北京 06:30），约每 6 天一次
+  - cron: '30 22 */5 * *'  # 兜底：每月 1/6/11/16/21/26/31 日 UTC 22:30（北京 06:30），回写失效时每 5 天一次
   workflow_dispatch:
     inputs:
       dry_run:
@@ -35,7 +35,7 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
-        pip install -r requirements.txt
+        pip install seleniumbase requests
         seleniumbase install chromedriver
 
     - name: ⚙ 设置代理 (sing-box)
@@ -52,7 +52,7 @@ jobs:
         COOKIE: ${{ secrets.COOKIE }}
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        RENEW_THRESHOLD_H: ${{ vars.RENEW_THRESHOLD_H || '168' }}
+        RENEW_THRESHOLD_H: ${{ vars.RENEW_THRESHOLD_H || '72' }}
         SHIELD_TIMEOUT: '240'
         DRY_RUN: ${{ github.event.inputs.dry_run == 'true' && '1' || '' }}
         DEBUG: ${{ github.event.inputs.dry_run == 'true' && '1' || '' }}
@@ -110,9 +110,9 @@ jobs:
           fi
 
           if [ "$DUE_EPOCH" -gt "$NOW" ]; then
-            NEXT=$((DUE_EPOCH - 20 * 3600))
+            NEXT=$((DUE_EPOCH - 24 * 3600))
             if [ "$NEXT" -lt $((NOW + 1800)) ]; then
-              echo "⚠️ 距到期不足 20 小时，改为 6 小时后重试"
+              echo "⚠️ 距到期不足 24.5 小时，改为 6 小时后重试"
               NEXT=$((NOW + 6 * 3600))
             fi
           else
@@ -127,7 +127,7 @@ jobs:
 
           LINE=$(grep -n "cron: '" "$WF" | head -n1 | cut -d: -f1)
           if [ -n "$LINE" ]; then
-            sed -i "${LINE}c\\  - cron: '$CRON'  # 自动更新：到期前 20 小时（$NEXT_HUMAN UTC）" "$WF"
+            sed -i "${LINE}c\\  - cron: '$CRON'  # 自动更新：到期前 24 小时（$NEXT_HUMAN UTC）" "$WF"
             git add "$WF"
           else
             echo "⚠️ 未找到 cron 行，保持原调度"
@@ -136,6 +136,8 @@ jobs:
 
         # 改 workflow 文件必须用带 workflow 权限的 PAT，默认 GITHUB_TOKEN 会被拒绝
         if [ -n "${GH_PAT:-}" ]; then
+          # checkout 会写入 extraheader 覆盖 remote URL 里的 PAT，必须先清掉
+          git config --local --unset-all http.https://github.com/.extraheader || true
           git remote set-url origin "https://x-access-token:${GH_PAT}@github.com/${{ github.repository }}.git"
         else
           echo "⚠️ 未配置 GH_PAT，无法推送 workflow 改动"
